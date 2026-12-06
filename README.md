@@ -4,7 +4,7 @@
 
 由 cron-job.org 每 15 分鐘 call GitHub API 觸發（GitHub 自己嘅 schedule 唔準時，已經拎走）。token 2027/1/31 到期。
 
-- 有新空房：即刻 send Telegram。
+- 有新空房，或者同一日多咗款房型：即刻 send Telegram，寫明房型同 2 人 1 晚總價（最平嗰個 plan）。
 - 每日香港時間朝早 9 點後：send 一次「仲喺度行緊」。
 - 連續 3 次查唔到某間：send 警告（可能個網改咗）。
 - 1/18 之後自動停。

@@ -93,9 +93,52 @@ def months_of(dates):
     return out
 
 
-def slot(hotel, source, d, info, url, room=""):
+def slot(hotel, source, d, info, url, room="", price=None):
+    """price = 2 大人 1 晚嘅總價（円），唔知就 None。"""
     return {"hotel": hotel, "source": source, "date": d.isoformat(), "room": room,
-            "info": info, "url": url}
+            "info": info, "url": url, "price": price}
+
+
+def yen(text):
+    return int(re.sub(r"\D", "", text))
+
+
+def room_slots(hotel, source, d, info, url, rooms):
+    """rooms = {房型: 總價}；攞唔到房型就照報有房，房型留空。"""
+    if not rooms:
+        return [slot(hotel, source, d, info, url)]
+    return [slot(hotel, source, d, info, url, room, price) for room, price in rooms.items()]
+
+
+def add_room(rooms, room, price):
+    """同一款房有幾個 plan，記最平嗰個。"""
+    room = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", room)).strip()
+    if room and (rooms.get(room) is None or (price is not None and price < rooms[room])):
+        rooms[room] = price
+
+
+def detail_rooms(label, fn, *args):
+    """攞房型同價錢；失敗唔當出錯，照報有房。"""
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001
+        print(f"room detail failed for {label}: {e}", file=sys.stderr)
+        return {}
+
+
+def nj_rooms(code, d):
+    h = fetch(f"https://www.nj-yoyaku.net/{code}/plan.aspx?TDT={d:%Y%m%d}&NZ={ADULTS}")
+    rooms = {}
+    for room, block in re.findall(r"<div class='pcont'><h4>(.*?)</h4>(.*?)(?=<div class='pcont'>|<div class='pfoot'>)",
+                                  h, re.S):
+        p = re.search(rf"{ADULTS}名利用時\s*([\d,]+)円", block)
+        add_room(rooms, room, yen(p.group(1)) * ADULTS if p else None)
+    if not rooms:  # 得一個 plan 嗰日會直接出 plan 詳細頁：標題係「plan 名 - 房型」
+        title = re.search(r"<h\d[^>]*>[^<]* - ([^<]+)</h\d>", h)
+        p = re.search(rf"{ADULTS}名利用時</div>\s*<div>([\d,]+)円", h)
+        if title:
+            add_room(rooms, title.group(1), yen(p.group(1)) * ADULTS if p else None)
+    return rooms
 
 
 def check_nj(name, code, dates):
@@ -113,8 +156,9 @@ def check_nj(name, code, dates):
                 raise RuntimeError(f"day {d} missing from calendar")
             attrs, mark = cells[d.day]
             if "onclick" in attrs or mark in OPEN_MARKS:  # ※ 等冇得撳嘅格 = 未開放
-                slots.append(slot(name, "協會網", d, mark,
-                                  f"https://www.nj-yoyaku.net/{code}/plan.aspx?TDT={d:%Y%m%d}&NZ={ADULTS}"))
+                url = f"https://www.nj-yoyaku.net/{code}/plan.aspx?TDT={d:%Y%m%d}&NZ={ADULTS}"
+                slots += room_slots(name, "協會網", d, mark, url, detail_rooms(name, nj_rooms, code, d))
+                time.sleep(1)
     return slots
 
 
@@ -123,7 +167,7 @@ def check_489ban(name, code, dates):
     fa-circle 空室あり、fa-xmark 満室、fa-square-phone 要打電話、fa-minus 受付できません。"""
     base = f"https://reserve.489ban.net/client/{code}/0/plan/availability/"
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    fetch(base + "daily", opener=opener, tries=1)  # 攞 session cookie
+    page = fetch(base + "daily", opener=opener, tries=1)  # 攞 session cookie
     first = min(dates)
     raw = fetch(f"{base}dailycalendar?year={first.year}&month={first.month}&planType=1",
                 headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"},
@@ -153,8 +197,37 @@ def check_489ban(name, code, dates):
         if html is None:
             raise RuntimeError(f"day {d} missing; sample cell: {next(iter(cells.values()), '')[:150]!r}")
         if re.search(r"fa-(circle|triangle)", html) and "fa-circle-xmark" not in html:
-            slots.append(slot(name, "官網", d, "空室あり", base + "daily"))
+            rooms = detail_rooms(name, ban489_rooms, code, d, opener, page)
+            slots += room_slots(name, "官網", d, "空室あり", base + "daily", rooms)
+            time.sleep(2)
     return slots
+
+
+def ban489_rooms(code, d, opener, page):
+    """489ban plan 一覽（網頁用 AJAX 攞）：每款有得訂嘅房 + 「2名様1室利用時」每人價錢。"""
+    plan_url = f"https://reserve.489ban.net/client/{code}/0/plan"
+    adults = re.findall(r'name="guests\[(\d+)\]\[adult\]"', page)
+    if not adults:  # 有啲頁冇人數揀，就去 plan 頁攞
+        page = fetch(plan_url, opener=opener, tries=1)
+        adults = re.findall(r'name="guests\[(\d+)\]\[adult\]"', page)
+    csrf = re.search(r'name="csrf-token" content="([^"]+)"', page)
+    if not adults or not csrf:
+        raise RuntimeError("guest types / csrf token not found")
+    split = [ADULTS - ADULTS // 2, ADULTS // 2] if len(adults) > 1 else [ADULTS]  # 男女各一
+    q = [("date", d.isoformat()), ("checkout", (d + timedelta(days=1)).isoformat()), ("roomCount", 1)]
+    q += [(f"guests[{gid}][adult]", n) for gid, n in zip(adults, split) if n]
+    raw = fetch(f"https://reserve.489ban.net/client/{code}/0/planlist/search?{urllib.parse.urlencode(q)}",
+                data=b"", opener=opener, tries=1,
+                headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json",
+                         "X-CSRF-TOKEN": csrf.group(1)})
+    h = json.loads(raw).get("planList", "")
+    rooms = {}
+    for block in re.split(r'<dl class="webc_inner_single plan_room', h)[1:]:
+        room = re.search(r"<dt>\s*<span>(.*?)</span>", block, re.S)
+        p = re.search(r"利用時\s*\)\s*(?:<[^>]+>\s*)*([\d,]+)円", block)
+        if room:
+            add_room(rooms, room.group(1), yen(p.group(1)) * ADULTS if p else None)
+    return rooms
 
 
 def ys_rooms(yid):
@@ -201,9 +274,10 @@ def check_yado_sagashi(name, yid, dates):
                 bg = bg.group(1).strip() if bg else ""
                 price = re.search(r"<b>([^<]*)</b>", c)
                 if "openpl(" in c or re.search(r"\d+\s*室", bg):
-                    slots.append(slot(hotel, "官網", d, f"{bg} {price.group(1) if price else ''}/人".strip(),
+                    each = re.sub(r"[^\d,]", "", price.group(1)) if price else ""
+                    slots.append(slot(hotel, "官網", d, bg,
                                       f"{YS_BASE}plcal.jsp?y={yid}&p={p}&pe={ADULTS}&in={d:%Y/%m/%d}&cmfrm=1",
-                                      room))
+                                      room, yen(each) * ADULTS if each.strip(",") else None))  # 月曆價錢係每人
             time.sleep(1)
     return slots
 
@@ -226,7 +300,13 @@ def check_hpdsp(name, url, yad_no, dates):
             raise RuntimeError(f"{d}: page format changed")
         if none:
             continue
-        slots.append(slot(name, "官網", d, f"{n} 個 plan", f"{url}?{q}"))
+        rooms = {}
+        for link in re.findall(r'<a class="plan_list-detail_link".*?</a>', h, re.S):
+            room = re.search(r'<p class="plan_list-title">(.*?)</p>', link, re.S)
+            total = re.search(r'plan_list-price__sp-sum">\s*[￥¥]?\s*([\d,]+)', link)  # 合計（2 人）
+            if room:
+                add_room(rooms, room.group(1), yen(total.group(1)) if total else None)
+        slots += room_slots(name, "官網", d, f"{n} 個 plan", f"{url}?{q}", rooms)
         time.sleep(1)
     return slots
 
@@ -240,9 +320,29 @@ def check_tabichat(name, code, dates):
     if "rates" not in data:
         raise RuntimeError(f"unexpected reply: {str(data)[:150]}")
     open_days = {r["date"]: r for r in data["rates"]}
-    return [slot(name, "官網", d, f"{open_days[d.isoformat()].get('price', '')}",
-                 f"https://tabichat.jp/engine/hotels/{code}")
-            for d in dates if d.isoformat() in open_days]
+    slots = []
+    for d in dates:
+        if d.isoformat() not in open_days:
+            continue
+        rooms = detail_rooms(name, tabichat_rooms, code, d)
+        slots += room_slots(name, "官網", d, "", f"https://tabichat.jp/engine/hotels/{code}", rooms)
+        time.sleep(1)
+    return slots
+
+
+def tabichat_rooms(code, d):
+    """availabilities：rates 每個 = 一個有得訂嘅 plan + 房，total_price 係成間房嘅價。"""
+    q = urllib.parse.urlencode({"checkin_date": f"{d:%Y/%m/%d}",
+                                "checkout_date": f"{d + timedelta(days=1):%Y/%m/%d}",
+                                "guests[][adults]": ADULTS})
+    hotel = json.loads(fetch(f"https://tabichat.jp/engine/api/v1/hotels/{code}/availabilities?{q}",
+                             headers={"Accept": "application/json"}))["hotel"]
+    names = {r["id"]: r["name"] for r in hotel.get("hotel_rooms", [])}
+    rooms = {}
+    for r in hotel.get("rates", []):
+        add_room(rooms, names.get(r.get("hotel_room_id"), f"room {r.get('hotel_room_id')}"),
+                 r.get("total_price_cents") or None)
+    return rooms
 
 
 def check_liberty(name, site, facility, dates):
@@ -267,11 +367,16 @@ def check_liberty(name, site, facility, dates):
             data=json.dumps(body).encode(), headers=headers))
         if not isinstance(plans, list):
             raise RuntimeError(f"unexpected reply: {str(plans)[:150]}")
-        rooms = {rm["name"] for p in plans for rm in p.get("rooms", [])
-                 for a in rm.get("appDatePrices", [])
-                 if a.get("appDateId") == n and (a.get("status") or {}).get("isAvailable")}
-        for room in sorted(rooms):
-            slots.append(slot(name, "官網", d, "", page, room))
+        # 淨係查 1 晚，所以每款房得一格；appDateId 會係退房日（n+1），唔好用佢對日子
+        rooms = {}
+        for p in plans:
+            for rm in p.get("rooms", []):
+                for a in rm.get("appDatePrices", []):
+                    if (a.get("status") or {}).get("isAvailable"):
+                        total = a.get("totalPrice") or a.get("price")
+                        add_room(rooms, rm["name"], int(total) if total else None)
+        for room, price in sorted(rooms.items()):
+            slots.append(slot(name, "官網", d, "", page, room, price))
         time.sleep(1)
     return slots
 
@@ -291,8 +396,10 @@ def check_all(dates):
             errors.append(f"{label}: {e}")
         time.sleep(1)
     unique = {}
-    for s in slots:  # 同一間同一日同一款房，唔同 plan 只報一次
-        unique.setdefault(slot_key(s), s)
+    for s in slots:  # 同一間同一日同一款房，唔同 plan 只報一次，報最平嗰個
+        old = unique.get(slot_key(s))
+        if old is None or (s["price"] is not None and (old["price"] is None or s["price"] < old["price"])):
+            unique[slot_key(s)] = s
     return list(unique.values()), errors
 
 
@@ -301,17 +408,32 @@ def fmt_date(iso):
     return f"{d.month}/{d.day}({WEEKDAY[d.weekday()]})"
 
 
-def slot_key(s):
+def slot_key(s):  # 房型係 key 嘅一部分：同一日多咗款房都會通知；價錢唔係
     return f"{s['hotel']}|{s.get('source', '')}|{s['date']}|{s['room']}"
 
 
+def room_line(s):
+    room = s["room"] or "房型查唔到"
+    price = f"{s['price']:,}円" if s.get("price") else "價錢查唔到"
+    return f"- {room}：{price}"
+
+
 def alert_text(slots, new_keys):
-    lines = [f"銀山溫泉有房！（{ADULTS} 大人，1 晚）", ""]
-    for s in sorted(slots, key=lambda s: (s["date"], s["hotel"])):
-        tag = "[新] " if slot_key(s) in new_keys else ""
-        extra = " ".join(x for x in (s["room"], s["info"]) if x)
-        lines += [f"{tag}{s['hotel']}（{s.get('source', '')}）入住 {fmt_date(s['date'])} {extra}".rstrip(),
-                  s["url"], ""]
+    lines = [f"銀山溫泉有房！（{ADULTS} 大人 1 晚，價錢係 {ADULTS} 人總價，最平嗰個 plan）", ""]
+    order = sorted(slots, key=lambda s: (s["date"], s["hotel"], s.get("source", ""), s.get("price") or 0))
+    groups = {}
+    for s in order:
+        if slot_key(s) in new_keys:
+            groups.setdefault((s["date"], s["hotel"], s.get("source", ""), s["url"]), []).append(s)
+    for (d, hotel, source, url), ss in groups.items():
+        info = " ".join(sorted({s["info"] for s in ss if s["info"]}))
+        lines.append(f"[新] {hotel}（{source}）入住 {fmt_date(d)} {info}".rstrip())
+        lines += [room_line(s) for s in ss] + [url, ""]
+    old = [s for s in order if slot_key(s) not in new_keys]
+    if old:
+        lines.append("之前 send 過、仲有房：")
+        lines += [f"- {s['hotel']}（{s.get('source', '')}）{fmt_date(s['date'])} {room_line(s)[2:]}"
+                  for s in old] + [""]
     lines.append("快啲去訂。")
     return "\n".join(lines)
 
@@ -334,16 +456,24 @@ def send(text, dry_run):
     if dry_run or not token or not chat_ids:
         print("----- (not sent) -----\n" + text + "\n----------------------")
         return
+    parts, cur = [], ""
+    for line in text.split("\n"):  # Telegram 每段最多 4096 字，太長就分幾段 send
+        if cur and len(cur) + len(line) + 1 > 4000:
+            parts.append(cur)
+            cur = ""
+        cur = f"{cur}\n{line}" if cur else line[:4000]
+    parts.append(cur)
     for chat_id in chat_ids:
-        body = urllib.parse.urlencode({"chat_id": chat_id, "text": text[:4000],
-                                       "disable_web_page_preview": "true"}).encode()
-        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body)
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                r.read()
-            print(f"sent to {chat_id}")
-        except Exception as e:  # noqa: BLE001 - 一個 chat 失敗照 send 其他
-            print(f"telegram send failed for {chat_id}: {e}", file=sys.stderr)
+        for part in parts:
+            body = urllib.parse.urlencode({"chat_id": chat_id, "text": part,
+                                           "disable_web_page_preview": "true"}).encode()
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    r.read()
+                print(f"sent to {chat_id}")
+            except Exception as e:  # noqa: BLE001 - 一個 chat 失敗照 send 其他
+                print(f"telegram send failed for {chat_id}: {e}", file=sys.stderr)
 
 
 def load_state():
