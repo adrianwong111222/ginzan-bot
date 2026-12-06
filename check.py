@@ -1,4 +1,5 @@
-"""銀山溫泉空房檢查：14 間旅館（13 間銀山 + 越後湯沢松泉閣花月），2 大人 1 晚，入住 2027-01-14 至 2027-01-18。
+"""銀山溫泉空房檢查：15 間旅館（13 間銀山 + 越後湯沢 松泉閣花月、Constellation），2 大人 1 晚，入住 2027-01-14 至 2027-01-18。
+（Constellation 最少要住 2 晚，所以佢查 2 晚，入住 1/14–1/17。）
 
 每間旅館查兩個地方（如果有）：
   協會網：銀山温泉観光協会嘅聯合訂房 nj-yoyaku.net
@@ -66,7 +67,11 @@ TABICHAT_FUJIYA = ("藤屋", "fujiyaginzan")
 LIBERTY_SHOWAKAN = ("味とまごころの宿 昭和館", "cc5f559e549f4f2fac443b9673014a37",
                     "facility-db690034-b45f-46b5-84d1-3f8ba4b8f522")
 # 旅館 松本 官網用 rwiths.net，連唔到，所以淨係查協會網
-HOTEL_COUNT = 14
+# 越後湯沢 Constellation：官網自己嘅 API；呢段日子最少住 2 晚，所以查 2 晚
+CONSTELLATION = ("Constellation（越後湯沢）", "https://constellation-yuzawa.com/")
+CONSTELLATION_NIGHTS = 2
+CONSTELLATION_ROOMS = {"905016144": ("洋室・雪景色ツイン", 2), "905016143": ("和室・雪景色の畳の間", 3)}  # 房名、最多人數
+HOTEL_COUNT = 15
 
 WEEKDAY = "一二三四五六日"
 OPEN_MARKS = {"○", "◎", "△"}
@@ -381,13 +386,52 @@ def check_liberty(name, site, facility, dates):
     return slots
 
 
+def check_constellation(name, base, dates):
+    """官網 API（網頁 booking.html 用嘅）：availability 俾每款房嘅剩餘房數同總價；
+    calendar 話邊日可以入住、住幾多晚。網頁兩樣都要啱先俾訂，我哋都一樣。"""
+    api = base + "constellation-smartorder-api.php?"
+    n = CONSTELLATION_NIGHTS
+    checkins = [d for d in dates if d + timedelta(days=n - 1) <= max(dates)] or dates[:1]
+    stays = {}  # (roomId, 入住日) -> 呢晚數可唔可以
+    for rid in CONSTELLATION_ROOMS:
+        q = {"action": "calendar", "roomId": rid, "startDate": min(checkins).isoformat(),
+             "endDate": max(checkins).isoformat(), "adultCount": "1"}
+        cal = json.loads(fetch(api + urllib.parse.urlencode(q)))
+        if not cal.get("ok"):
+            raise RuntimeError(f"calendar: {str(cal)[:150]}")
+        for day in cal.get("dailyAvails", []):
+            stays[(rid, day["date"])] = day.get("status") == "Avail" and n in day.get("availableNights", [])
+        time.sleep(1)
+    slots = []
+    for d in checkins:
+        if not any(stays.get((rid, d.isoformat())) for rid in CONSTELLATION_ROOMS):
+            continue
+        q = {"action": "availability", "checkIn": d.isoformat(), "checkOut": (d + timedelta(days=n)).isoformat(),
+             "adultCount": ADULTS, "childCount": 0}
+        data = json.loads(fetch(api + urllib.parse.urlencode(q)))
+        if not data.get("ok"):
+            raise RuntimeError(f"availability: {str(data)[:150]}")
+        rooms = {}
+        for r in data.get("roomRates", []):
+            rid = str(r.get("roomId"))
+            room, most = CONSTELLATION_ROOMS.get(rid, (r.get("roomName", rid), ADULTS))
+            if (stays.get((rid, d.isoformat())) and ADULTS <= most and r.get("inventoryVerified")
+                    and int(r.get("roomCount") or 0) >= 1 and int(r.get("totalAmount") or 0) > 0):
+                add_room(rooms, room, int(r["totalAmount"]))
+        for room, price in rooms.items():
+            slots.append(slot(name, "官網", d, f"住 {n} 晚（價錢係 {n} 晚總價）", base + "booking.html", room, price))
+        time.sleep(1)
+    return slots
+
+
 def check_all(dates):
     jobs = [(f"{n}（協會網）", check_nj, (n, c)) for n, c in NJ_HOTELS]
     jobs += [(f"{n}（官網）", check_489ban, (n, c)) for n, c in BAN489_HOTELS]
     jobs += [(f"{n}（官網）", check_yado_sagashi, (n, y)) for n, y in YS_HOTELS]
     jobs += [(f"{HPDSP_HEIHACHI[0]}（官網）", check_hpdsp, HPDSP_HEIHACHI),
              (f"{TABICHAT_FUJIYA[0]}（官網）", check_tabichat, TABICHAT_FUJIYA),
-             (f"{LIBERTY_SHOWAKAN[0]}（官網）", check_liberty, LIBERTY_SHOWAKAN)]
+             (f"{LIBERTY_SHOWAKAN[0]}（官網）", check_liberty, LIBERTY_SHOWAKAN),
+             (f"{CONSTELLATION[0]}（官網）", check_constellation, CONSTELLATION)]
     slots, errors = [], []
     for label, fn, args in jobs:
         try:
@@ -419,7 +463,7 @@ def room_line(s):
 
 
 def alert_text(slots, new_keys):
-    lines = [f"銀山溫泉有房！（{ADULTS} 大人 1 晚，價錢係 {ADULTS} 人總價，最平嗰個 plan）", ""]
+    lines = [f"銀山溫泉有房！（{ADULTS} 大人；冇寫就係住 1 晚；價錢係 {ADULTS} 人總價、最平嗰個 plan）", ""]
     order = sorted(slots, key=lambda s: (s["date"], s["hotel"], s.get("source", ""), s.get("price") or 0))
     groups = {}
     for s in order:
